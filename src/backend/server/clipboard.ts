@@ -126,17 +126,12 @@ async function requireLogin(c: any): Promise<boolean> {
 export const clipboardRouter = new Hono()
 
 clipboardRouter.get("/", async (c) => {
-  if (!(await requireLogin(c))) {
-    return c.json({ code: 401, message: "请先登录", data: null }, 401)
-  }
+  // 剪贴板不登录可用（sky 要求）；知道网址者可读写，勿放敏感信息
   const data = await readClipboard(c.env)
   return c.json({ code: 200, message: "success", data })
 })
 
 clipboardRouter.put("/item", async (c) => {
-  if (!(await requireLogin(c))) {
-    return c.json({ code: 401, message: "请先登录", data: null }, 401)
-  }
   let body: any = null
   try {
     body = await c.req.json()
