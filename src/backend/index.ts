@@ -1,6 +1,7 @@
 import { Hono } from "hono"
 import { setupRouter } from "./server/router"
 import { rawRouter } from "./server/raw"
+import { clipboardPageHtml } from "./server/clipboard"
 import { setEnvCtx } from "./internal/model/db"
 
 const app = new Hono()
@@ -33,6 +34,14 @@ let spaFallbackHtml: string | null = null
 export function setSpaFallbackHtml(html: string) {
   spaFallbackHtml = html
 }
+
+// 跨设备剪贴板同步页面（独立页面，数据走 /api/clipboard，需登录）
+app.get("/clipboard", (c) =>
+  c.body(clipboardPageHtml, 200, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-cache, no-store, must-revalidate",
+  }),
+)
 
 app.all("*", async (c) => {
   const env = c.env as any
