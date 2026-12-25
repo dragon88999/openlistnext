@@ -6,6 +6,7 @@ import { getUserFromContext } from "./middlewares"
  * 跨设备剪贴板同步
  *
  * - 页面：GET /clipboard（在 src/backend/index.ts 挂载，独立 HTML 页面）
+ * - 顶部文件上传/下载调用项目原接口：PUT /api/fs/put、POST /api/fs/list、GET /d/<path>
  * - API：GET /api/clipboard 拉取 5 组文本；PUT /api/clipboard/item 保存单组
  * - 存储：复用现有 KV（ESA EdgeKV / Cloudflare KV / EdgeOne Blob），
  *   每组一个 key `openlistnext_clipboard_<n>`（EdgeKV 单值上限 1.8MB，
@@ -216,6 +217,21 @@ export const clipboardPageHtml = `<!DOCTYPE html>
   .seg button.active { background: #1890ff; border-color: #1890ff; color: #fff; font-weight: 600; }
   .topbar .big button { min-height: 52px; font-size: 17px; font-weight: 600; }
   .topbar-label { font-size: 13px; color: #666; margin-bottom: 6px; }
+  .dirrow { display: flex; gap: 8px; }
+  .dirrow input { flex: 1 1 auto; min-width: 0; min-height: 48px; padding: 10px; border: 1px solid #d7dae0; border-radius: 10px; font-size: 16px; background: #fff; }
+  .dirrow button { flex: 0 0 76px; }
+  #file-panel { background: #fff; border: 1px solid #e3e5e8; border-radius: 10px; margin-top: 8px; overflow: hidden; display: none; }
+  #file-panel.open { display: block; }
+  .fp-head { display: flex; gap: 8px; align-items: center; padding: 10px 12px; border-bottom: 1px solid #eef0f2; font-size: 14px; }
+  .fp-head .path { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+  .fp-head button { flex: 0 0 auto; min-height: 40px; padding: 6px 14px; font-size: 14px; }
+  .fp-item { display: flex; gap: 10px; align-items: center; width: 100%; min-height: 52px; padding: 10px 12px; border: 0; border-bottom: 1px solid #f2f3f5; border-radius: 0; background: #fff; text-align: left; font-size: 15px; }
+  .fp-item .nm { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .fp-item .sz { flex: 0 0 auto; color: #999; font-size: 12px; }
+  .fp-empty { padding: 16px 12px; color: #888; font-size: 14px; }
+  .progress { height: 6px; background: #eef0f2; border-radius: 3px; margin-top: 8px; overflow: hidden; display: none; }
+  .progress > div { height: 100%; width: 0; background: #1890ff; transition: width .2s; }
+  .btns.small button { min-height: 42px; font-size: 14px; }
 </style>
 </head>
 <body>
@@ -223,13 +239,19 @@ export const clipboardPageHtml = `<!DOCTYPE html>
   <h1>剪贴板同步</h1>
   <div class="sub">5 组文本跨设备同步，单组上限 1MB（约 33 万汉字）。输入后自动保存，其他设备打开本页即可看到；每 5 秒自动拉取最新。</div>
   <div class="topbar">
-    <div class="topbar-label">上传 / 下载针对所选组（点文本框也会选中该组）：</div>
-    <div class="row seg" id="seg"></div>
+    <div class="topbar-label">文件上传 / 下载（OpenList 原接口，目录默认根目录 /，可改）：</div>
+    <div class="row dirrow">
+      <input id="dir-input" type="text" value="/" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="目标目录，如 / 或 /lo">
+      <button id="btn-refresh" title="刷新文件列表">刷新</button>
+    </div>
     <div class="row big">
       <button class="primary" id="btn-upload">⬆ 上传文件</button>
-      <button id="btn-download">⬇ 下载文本</button>
+      <button id="btn-download">⬇ 下载文件</button>
     </div>
-    <input type="file" id="file-input" accept=".txt,.md,.json,.log,.csv,.xml,.html,.htm,.js,.ts,.css,.ini,.yaml,.yml,.toml,text/plain" style="display:none">
+    <div class="progress" id="upload-progress"><div></div></div>
+    <div id="file-panel"></div>
+    <input type="file" id="file-input" multiple style="display:none">
+    <input type="file" id="text-file-input" accept=".txt,.md,.json,.log,.csv,.xml,.html,.htm,.js,.ts,.css,.ini,.yaml,.yml,.toml,text/plain" style="display:none">
   </div>
   <div id="status">加载中…</div>
   <div id="slots"></div>
@@ -301,78 +323,211 @@ export const clipboardPageHtml = `<!DOCTYPE html>
     statusEl.innerHTML = '未登录或登录已过期，请先 <a href="/@login">登录 OpenList</a> 后再打开本页。';
   }
 
-  // 顶部上传/下载：组号选择 1-5
-  var selected = 0;
-  var segEl = document.getElementById("seg");
-  var segBtns = [];
-  function selectSlot(idx) {
-    selected = idx;
-    for (var j = 0; j < SLOT_COUNT; j++) {
-      segBtns[j].className = j === idx ? "active" : "";
-    }
-  }
-  for (var s = 0; s < SLOT_COUNT; s++) {
-    (function (idx) {
-      var b = document.createElement("button");
-      b.textContent = "组 " + (idx + 1);
-      b.addEventListener("click", function () { selectSlot(idx); });
-      segEl.appendChild(b);
-      segBtns[idx] = b;
-    })(s);
-  }
-  selectSlot(0);
-
+  // ---- 顶部文件上传/下载：调用 OpenList 原接口 ----
+  // 上传 PUT /api/fs/put（File-Path 头）；列表 POST /api/fs/list；
+  // 下载 GET /d/<path>?sign=..&token=..（原 raw 下载路由）
+  var dirInput = document.getElementById("dir-input");
   var fileInput = document.getElementById("file-input");
+  var textFileInput = document.getElementById("text-file-input");
   var uploadBtn = document.getElementById("btn-upload");
   var downloadBtn = document.getElementById("btn-download");
+  var refreshBtn = document.getElementById("btn-refresh");
+  var panelEl = document.getElementById("file-panel");
+  var progressEl = document.getElementById("upload-progress");
+  var progressBar = progressEl.querySelector("div");
+  var curDir = localStorage.getItem("clipboard_dir") || "/";
+  dirInput.value = curDir;
+  var panelOpen = false;
+  var textImportSlot = 0;
 
+  function normDir(d) {
+    d = String(d || "/").trim();
+    if (!d) d = "/";
+    if (d.charAt(0) !== "/") d = "/" + d;
+    if (d.length > 1) d = d.replace(/\/+$/, "");
+    return d;
+  }
+  function joinPath(dir, name) {
+    return (dir === "/" ? "" : dir) + "/" + name;
+  }
+  function setDir(d, reload) {
+    curDir = normDir(d);
+    dirInput.value = curDir;
+    localStorage.setItem("clipboard_dir", curDir);
+    if (reload && panelOpen) loadFileList();
+  }
+  dirInput.addEventListener("change", function () { setDir(dirInput.value, true); });
+
+  function apiPost(path, body) {
+    return fetch(path, { method: "POST", headers: authHeaders(), body: JSON.stringify(body) })
+      .then(function (r) { return r.json(); });
+  }
+
+  // 上传：任意文件，可多选，逐个 PUT /api/fs/put，带进度
   uploadBtn.addEventListener("click", function () { fileInput.click(); });
   fileInput.addEventListener("change", function () {
-    var file = fileInput.files && fileInput.files[0];
+    var files = Array.prototype.slice.call(fileInput.files || []);
     fileInput.value = "";
-    if (!file) return;
-    var idx = selected;
-    if (file.size > MAX_BYTES) {
-      flashBtn(uploadBtn, "文件超限", false);
-      showToast("文件 " + fmtSize(file.size) + " 超过单组 1MB 上限，未上传", true);
-      setStatus("上传失败：文件超过 1MB 上限", true);
+    if (!files.length) return;
+    setDir(dirInput.value, false);
+    uploadFiles(files, 0, 0);
+  });
+  function uploadFiles(files, idx, okCount) {
+    if (idx >= files.length) {
+      progressEl.style.display = "none";
+      if (okCount === files.length) {
+        flashBtn(uploadBtn, "✓ 已上传", true);
+        showToast(okCount + " 个文件已上传到 " + curDir);
+        setStatus(okCount + " 个文件已上传到 " + curDir);
+      } else {
+        flashBtn(uploadBtn, "部分失败", false);
+        showToast("上传完成：" + okCount + "/" + files.length + " 成功", okCount === 0);
+        setStatus("上传完成：" + okCount + "/" + files.length + " 成功", okCount === 0);
+      }
+      if (panelOpen) loadFileList();
       return;
     }
-    if (areas[idx].value && !confirm("文本 " + (idx + 1) + " 已有内容，上传将覆盖，确定吗？")) return;
+    var file = files[idx];
+    var target = joinPath(curDir, file.name);
+    progressEl.style.display = "block";
+    progressBar.style.width = "0%";
+    setStatus("上传中 " + (idx + 1) + "/" + files.length + "：" + file.name + "（" + fmtSize(file.size) + "）→ " + curDir);
+    var xhr = new XMLHttpRequest();
+    xhr.open("PUT", "/api/fs/put", true);
+    xhr.setRequestHeader("Authorization", token);
+    xhr.setRequestHeader("File-Path", encodeURIComponent(target));
+    xhr.upload.onprogress = function (e) {
+      if (e.lengthComputable) progressBar.style.width = Math.round(e.loaded / e.total * 100) + "%";
+    };
+    xhr.onload = function () {
+      var resp = null;
+      try { resp = JSON.parse(xhr.responseText); } catch (e) {}
+      if (resp && resp.code === 200) {
+        uploadFiles(files, idx + 1, okCount + 1);
+      } else if (resp && (resp.code === 401 || resp.code === 403)) {
+        progressEl.style.display = "none";
+        flashBtn(uploadBtn, "上传失败", false);
+        showToast("无上传权限，请确认已登录且账号可写", true);
+        setStatus("上传失败：无权限（" + (resp.message || resp.code) + "）", true);
+      } else {
+        showToast("「" + file.name + "」上传失败：" + ((resp && resp.message) || ("HTTP " + xhr.status)), true);
+        uploadFiles(files, idx + 1, okCount);
+      }
+    };
+    xhr.onerror = function () {
+      showToast("「" + file.name + "」上传网络错误", true);
+      uploadFiles(files, idx + 1, okCount);
+    };
+    xhr.send(file);
+  }
+
+  // 下载：展开文件列表，点目录进入，点文件下载
+  downloadBtn.addEventListener("click", function () {
+    panelOpen = !panelOpen;
+    panelEl.className = panelOpen ? "open" : "";
+    if (panelOpen) { setDir(dirInput.value, false); loadFileList(); }
+  });
+  refreshBtn.addEventListener("click", function () {
+    setDir(dirInput.value, false);
+    if (!panelOpen) { panelOpen = true; panelEl.className = "open"; }
+    loadFileList();
+    flashBtn(refreshBtn, "✓ 已刷新", true);
+  });
+  function loadFileList() {
+    panelEl.innerHTML = '<div class="fp-empty">加载 ' + curDir + ' …</div>';
+    apiPost("/api/fs/list", { path: curDir, page: 1, per_page: 0, refresh: false })
+      .then(function (resp) {
+        if (resp.code === 401) { needLogin(); return; }
+        if (resp.code !== 200) {
+          panelEl.innerHTML = '<div class="fp-empty">列表失败：' + (resp.message || resp.code) + '（确认目录存在且已挂载存储）</div>';
+          return;
+        }
+        var items = (resp.data && resp.data.content) || [];
+        items.sort(function (a, b) {
+          if (!!a.is_dir !== !!b.is_dir) return a.is_dir ? -1 : 1;
+          return String(a.name).localeCompare(String(b.name));
+        });
+        var html = '<div class="fp-head">' +
+          (curDir !== "/" ? '<button id="fp-up">⬆ 上级</button>' : "") +
+          '<span class="path">' + curDir + '</span>' +
+          '<span class="sz">' + items.length + ' 项</span></div>';
+        if (!items.length) html += '<div class="fp-empty">此目录为空</div>';
+        panelEl.innerHTML = html;
+        var up = document.getElementById("fp-up");
+        if (up) up.addEventListener("click", function () {
+          var parent = curDir.replace(/\/[^\/]*$/, "") || "/";
+          setDir(parent, true);
+        });
+        items.forEach(function (item) {
+          var b = document.createElement("button");
+          b.className = "fp-item";
+          b.innerHTML = '<span>' + (item.is_dir ? "📁" : "📄") + '</span>' +
+            '<span class="nm"></span>' +
+            '<span class="sz">' + (item.is_dir ? "" : fmtSize(item.size || 0)) + '</span>';
+          b.querySelector(".nm").textContent = item.name;
+          b.addEventListener("click", function () {
+            var full = joinPath(curDir, item.name);
+            if (item.is_dir) { setDir(full, true); return; }
+            downloadFile(full, item);
+          });
+          panelEl.appendChild(b);
+        });
+      })
+      .catch(function (e) {
+        panelEl.innerHTML = '<div class="fp-empty">列表失败：' + e.message + '</div>';
+      });
+  }
+  function downloadFile(fullPath, item) {
+    // 原下载路由 /d/<path>，带列表返回的 sign（启用签名时必需）和登录 token
+    var url = "/d" + fullPath.split("/").map(encodeURIComponent).join("/");
+    var qs = [];
+    if (item && item.sign) qs.push("sign=" + encodeURIComponent(item.sign));
+    if (token) qs.push("token=" + encodeURIComponent(token));
+    if (qs.length) url += "?" + qs.join("&");
+    var a = document.createElement("a");
+    a.href = url;
+    a.download = item ? item.name : "";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    flashBtn(downloadBtn, "✓ 已下载", true);
+    showToast("开始下载「" + (item ? item.name : fullPath) + "」");
+    setStatus("开始下载 " + fullPath);
+  }
+
+  // 组文本导入/导出（保留上一版功能，移到每组小按钮）
+  function importTextFile(idx, btn) {
+    textImportSlot = idx;
+    textFileInput.click();
+  }
+  textFileInput.addEventListener("change", function () {
+    var file = textFileInput.files && textFileInput.files[0];
+    textFileInput.value = "";
+    if (!file) return;
+    var idx = textImportSlot;
+    if (file.size > MAX_BYTES) {
+      showToast("文件 " + fmtSize(file.size) + " 超过单组 1MB 上限，未导入", true);
+      return;
+    }
+    if (areas[idx].value && !confirm("文本 " + (idx + 1) + " 已有内容，导入将覆盖，确定吗？")) return;
     function onText(text) {
       areas[idx].value = text;
       updateCount(idx); autoGrow(idx);
       dirty[idx] = true;
-      if (overLimit(idx)) { flashBtn(uploadBtn, "超限未保存", false); return; }
+      if (overLimit(idx)) return;
       save(idx);
-      flashBtn(uploadBtn, "✓ 已上传", true);
-      showToast("已上传到文本 " + (idx + 1) + " 并同步");
-      setStatus("文件「" + file.name + "」已上传到文本 " + (idx + 1) + " 并同步");
-      areas[idx].scrollIntoView({ behavior: "smooth", block: "center" });
+      showToast("已导入到文本 " + (idx + 1) + " 并同步");
     }
-    function onErr(e) {
-      flashBtn(uploadBtn, "上传失败", false);
-      showToast("读取文件失败：" + (e && e.message ? e.message : e), true);
-      setStatus("上传失败：无法读取该文件，请选文本类文件（.txt/.md/.json/.log 等）", true);
-    }
-    if (file.text) {
-      file.text().then(onText, onErr);
-    } else {
+    if (file.text) file.text().then(onText, function (e) { showToast("读取失败：" + e.message, true); });
+    else {
       var reader = new FileReader();
       reader.onload = function () { onText(String(reader.result || "")); };
-      reader.onerror = function () { onErr(reader.error); };
       reader.readAsText(file);
     }
   });
-
-  downloadBtn.addEventListener("click", function () {
-    var idx = selected;
+  function exportTextFile(idx, btn) {
     var text = areas[idx].value;
-    if (!text) {
-      flashBtn(downloadBtn, "无内容", false);
-      showToast("文本 " + (idx + 1) + " 是空的，无内容可下载", true);
-      return;
-    }
+    if (!text) { flashBtn(btn, "无内容", false); showToast("文本 " + (idx + 1) + " 是空的", true); return; }
     var now = new Date();
     function pad(n) { return (n < 10 ? "0" : "") + n; }
     var stamp = now.getFullYear() + pad(now.getMonth() + 1) + pad(now.getDate()) + "-" +
@@ -386,10 +541,9 @@ export const clipboardPageHtml = `<!DOCTYPE html>
     a.click();
     a.remove();
     setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
-    flashBtn(downloadBtn, "✓ 已下载", true);
-    showToast("文本 " + (idx + 1) + " 已下载");
-    setStatus("文本 " + (idx + 1) + " 已下载为 " + a.download);
-  });
+    flashBtn(btn, "✓ 已导出", true);
+    showToast("文本 " + (idx + 1) + " 已导出");
+  }
 
   for (var i = 0; i < SLOT_COUNT; i++) {
     (function (idx) {
@@ -402,7 +556,10 @@ export const clipboardPageHtml = `<!DOCTYPE html>
         '<div class="btns">' +
         '<button class="primary" data-act="copy">复制</button>' +
         '<button data-act="paste">粘贴</button>' +
-        '<button data-act="clear">清除</button></div>';
+        '<button data-act="clear">清除</button></div>' +
+        '<div class="btns small">' +
+        '<button data-act="import">导入文本文件</button>' +
+        '<button data-act="export">导出为 txt</button></div>';
       slotsEl.appendChild(slot);
       var area = slot.querySelector("textarea");
       areas[idx] = area;
@@ -410,7 +567,6 @@ export const clipboardPageHtml = `<!DOCTYPE html>
       counts[idx] = slot.querySelector(".count");
       dirty[idx] = false;
 
-      area.addEventListener("focus", function () { selectSlot(idx); });
       area.addEventListener("input", function () {
         dirty[idx] = true;
         states[idx].textContent = "未保存…";
@@ -421,6 +577,8 @@ export const clipboardPageHtml = `<!DOCTYPE html>
       });
 
       slot.querySelector('[data-act="copy"]').addEventListener("click", function () { copySlot(idx, this); });
+      slot.querySelector('[data-act="import"]').addEventListener("click", function () { importTextFile(idx, this); });
+      slot.querySelector('[data-act="export"]').addEventListener("click", function () { exportTextFile(idx, this); });
       slot.querySelector('[data-act="paste"]').addEventListener("click", function () { pasteSlot(idx, this); });
       slot.querySelector('[data-act="clear"]').addEventListener("click", function () {
         area.value = "";
