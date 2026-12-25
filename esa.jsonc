@@ -3,9 +3,8 @@
   "entry": "./dist/esa-entry.js",
   "installCommand": "pnpm install --no-frozen-lockfile",
   "buildCommand": "pnpm run build",
-  "edgeFunctionFirst": true,
+  "edgeFunctionFirst": ["/c", "/clipboard", "/api/*", "/api/*/*", "/d/*", "/sd/*", "/p/*"],
   "assets": {
-    "directory": "./dist",
-    "notFoundStrategy": "404Page"
+    "directory": "./dist"
   }
 }
