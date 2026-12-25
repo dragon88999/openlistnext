@@ -17,6 +17,16 @@ app.use("*", async (c, next) => {
 // 在 Serverless 环境中，所有逻辑都是无状态的且由请求触发。
 // 这里不应该初始化任何常驻的后台任务 (如 Cron 或 线程池)。
 
+// 跨设备剪贴板同步页面（独立页面，数据走 /api/clipboard，需登录）
+// 必须在 API/SPA 兜底之前注册，避免被前端路由接管；/c 为手机短路径
+const clipboardPageHandler = (c: any) =>
+  c.body(clipboardPageHtml, 200, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-cache, no-store, must-revalidate",
+  })
+app.get("/c", clipboardPageHandler)
+app.get("/clipboard", clipboardPageHandler)
+
 // 挂载 API 到 /api
 const api = new Hono()
 setupRouter(api)
@@ -34,14 +44,6 @@ let spaFallbackHtml: string | null = null
 export function setSpaFallbackHtml(html: string) {
   spaFallbackHtml = html
 }
-
-// 跨设备剪贴板同步页面（独立页面，数据走 /api/clipboard，需登录）
-app.get("/clipboard", (c) =>
-  c.body(clipboardPageHtml, 200, {
-    "Content-Type": "text/html; charset=utf-8",
-    "Cache-Control": "no-cache, no-store, must-revalidate",
-  }),
-)
 
 app.all("*", async (c) => {
   const env = c.env as any
