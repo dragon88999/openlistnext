@@ -129,7 +129,7 @@ clipboardRouter.get("/", async (c) => {
     return c.json({ code: 401, message: "请先登录", data: null }, 401)
   }
   const data = await readClipboard(c.env)
-  return c.json({ code: 200, message: "success", data: { index, updated_at } })
+  return c.json({ code: 200, message: "success", data })
 })
 
 clipboardRouter.put("/item", async (c) => {
@@ -209,12 +209,28 @@ export const clipboardPageHtml = `<!DOCTYPE html>
   #status { font-size: 13px; color: #555; min-height: 18px; margin: 6px 0 12px; }
   #status.err { color: #d4380d; }
   a { color: #1890ff; }
+  .topbar { position: sticky; top: 0; z-index: 50; background: #f5f6f8; padding: 10px 0 10px; margin-bottom: 4px; }
+  .topbar .row { display: flex; gap: 8px; }
+  .topbar .row + .row { margin-top: 8px; }
+  .seg button { min-height: 44px; padding: 8px 4px; font-size: 15px; }
+  .seg button.active { background: #1890ff; border-color: #1890ff; color: #fff; font-weight: 600; }
+  .topbar .big button { min-height: 52px; font-size: 17px; font-weight: 600; }
+  .topbar-label { font-size: 13px; color: #666; margin-bottom: 6px; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <h1>剪贴板同步</h1>
   <div class="sub">5 组文本跨设备同步，单组上限 1MB（约 33 万汉字）。输入后自动保存，其他设备打开本页即可看到；每 5 秒自动拉取最新。</div>
+  <div class="topbar">
+    <div class="topbar-label">上传 / 下载针对所选组（点文本框也会选中该组）：</div>
+    <div class="row seg" id="seg"></div>
+    <div class="row big">
+      <button class="primary" id="btn-upload">⬆ 上传文件</button>
+      <button id="btn-download">⬇ 下载文本</button>
+    </div>
+    <input type="file" id="file-input" accept=".txt,.md,.json,.log,.csv,.xml,.html,.htm,.js,.ts,.css,.ini,.yaml,.yml,.toml,text/plain" style="display:none">
+  </div>
   <div id="status">加载中…</div>
   <div id="slots"></div>
 </div>
@@ -285,6 +301,96 @@ export const clipboardPageHtml = `<!DOCTYPE html>
     statusEl.innerHTML = '未登录或登录已过期，请先 <a href="/@login">登录 OpenList</a> 后再打开本页。';
   }
 
+  // 顶部上传/下载：组号选择 1-5
+  var selected = 0;
+  var segEl = document.getElementById("seg");
+  var segBtns = [];
+  function selectSlot(idx) {
+    selected = idx;
+    for (var j = 0; j < SLOT_COUNT; j++) {
+      segBtns[j].className = j === idx ? "active" : "";
+    }
+  }
+  for (var s = 0; s < SLOT_COUNT; s++) {
+    (function (idx) {
+      var b = document.createElement("button");
+      b.textContent = "组 " + (idx + 1);
+      b.addEventListener("click", function () { selectSlot(idx); });
+      segEl.appendChild(b);
+      segBtns[idx] = b;
+    })(s);
+  }
+  selectSlot(0);
+
+  var fileInput = document.getElementById("file-input");
+  var uploadBtn = document.getElementById("btn-upload");
+  var downloadBtn = document.getElementById("btn-download");
+
+  uploadBtn.addEventListener("click", function () { fileInput.click(); });
+  fileInput.addEventListener("change", function () {
+    var file = fileInput.files && fileInput.files[0];
+    fileInput.value = "";
+    if (!file) return;
+    var idx = selected;
+    if (file.size > MAX_BYTES) {
+      flashBtn(uploadBtn, "文件超限", false);
+      showToast("文件 " + fmtSize(file.size) + " 超过单组 1MB 上限，未上传", true);
+      setStatus("上传失败：文件超过 1MB 上限", true);
+      return;
+    }
+    if (areas[idx].value && !confirm("文本 " + (idx + 1) + " 已有内容，上传将覆盖，确定吗？")) return;
+    function onText(text) {
+      areas[idx].value = text;
+      updateCount(idx); autoGrow(idx);
+      dirty[idx] = true;
+      if (overLimit(idx)) { flashBtn(uploadBtn, "超限未保存", false); return; }
+      save(idx);
+      flashBtn(uploadBtn, "✓ 已上传", true);
+      showToast("已上传到文本 " + (idx + 1) + " 并同步");
+      setStatus("文件「" + file.name + "」已上传到文本 " + (idx + 1) + " 并同步");
+      areas[idx].scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+    function onErr(e) {
+      flashBtn(uploadBtn, "上传失败", false);
+      showToast("读取文件失败：" + (e && e.message ? e.message : e), true);
+      setStatus("上传失败：无法读取该文件，请选文本类文件（.txt/.md/.json/.log 等）", true);
+    }
+    if (file.text) {
+      file.text().then(onText, onErr);
+    } else {
+      var reader = new FileReader();
+      reader.onload = function () { onText(String(reader.result || "")); };
+      reader.onerror = function () { onErr(reader.error); };
+      reader.readAsText(file);
+    }
+  });
+
+  downloadBtn.addEventListener("click", function () {
+    var idx = selected;
+    var text = areas[idx].value;
+    if (!text) {
+      flashBtn(downloadBtn, "无内容", false);
+      showToast("文本 " + (idx + 1) + " 是空的，无内容可下载", true);
+      return;
+    }
+    var now = new Date();
+    function pad(n) { return (n < 10 ? "0" : "") + n; }
+    var stamp = now.getFullYear() + pad(now.getMonth() + 1) + pad(now.getDate()) + "-" +
+      pad(now.getHours()) + pad(now.getMinutes()) + pad(now.getSeconds());
+    var blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement("a");
+    a.href = url;
+    a.download = "clipboard-" + (idx + 1) + "-" + stamp + ".txt";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    flashBtn(downloadBtn, "✓ 已下载", true);
+    showToast("文本 " + (idx + 1) + " 已下载");
+    setStatus("文本 " + (idx + 1) + " 已下载为 " + a.download);
+  });
+
   for (var i = 0; i < SLOT_COUNT; i++) {
     (function (idx) {
       var slot = document.createElement("div");
@@ -304,6 +410,7 @@ export const clipboardPageHtml = `<!DOCTYPE html>
       counts[idx] = slot.querySelector(".count");
       dirty[idx] = false;
 
+      area.addEventListener("focus", function () { selectSlot(idx); });
       area.addEventListener("input", function () {
         dirty[idx] = true;
         states[idx].textContent = "未保存…";
