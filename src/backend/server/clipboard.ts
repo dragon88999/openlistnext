@@ -183,9 +183,14 @@ export const clipboardPageHtml = `<!DOCTYPE html>
   textarea { width: 100%; box-sizing: border-box; min-height: 84px; resize: vertical; border: 1px solid #d7dae0; border-radius: 8px; padding: 9px; font-size: 14px; line-height: 1.5; }
   textarea:focus { outline: 2px solid #1890ff33; border-color: #1890ff; }
   .btns { display: flex; gap: 8px; margin-top: 8px; }
-  button { flex: 1; padding: 9px 0; border: 1px solid #d7dae0; background: #fff; border-radius: 8px; font-size: 14px; cursor: pointer; }
+  button { flex: 1; padding: 9px 0; border: 1px solid #d7dae0; background: #fff; border-radius: 8px; font-size: 14px; cursor: pointer; transition: background .15s, color .15s, border-color .15s; }
   button:active { background: #eef4ff; }
   .primary { background: #1890ff; border-color: #1890ff; color: #fff; }
+  button.done { background: #52c41a; border-color: #52c41a; color: #fff; }
+  button.fail { background: #fff1f0; border-color: #ff4d4f; color: #d4380d; }
+  #toast { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%) translateY(16px); background: rgba(0,0,0,.82); color: #fff; font-size: 15px; padding: 10px 20px; border-radius: 999px; opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s; z-index: 99; max-width: 86vw; text-align: center; }
+  #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  #toast.err { background: rgba(180,30,10,.92); }
   #status { font-size: 13px; color: #555; min-height: 18px; margin: 6px 0 12px; }
   #status.err { color: #d4380d; }
   a { color: #1890ff; }
@@ -198,6 +203,7 @@ export const clipboardPageHtml = `<!DOCTYPE html>
   <div id="status">加载中…</div>
   <div id="slots"></div>
 </div>
+<div id="toast"></div>
 <script>
 (function () {
   var SLOT_COUNT = 5;
@@ -205,10 +211,32 @@ export const clipboardPageHtml = `<!DOCTYPE html>
   var statusEl = document.getElementById("status");
   var slotsEl = document.getElementById("slots");
   var areas = [], states = [], dirty = [], saveTimers = [];
+  var toastEl = document.getElementById("toast");
+  var toastTimer = null;
 
   function setStatus(msg, isErr) {
     statusEl.textContent = msg;
     statusEl.className = isErr ? "err" : "";
+  }
+  // 底部 toast 反馈，手机上看得清；1.8 秒自动消失
+  function showToast(msg, isErr) {
+    toastEl.textContent = msg;
+    toastEl.className = "show" + (isErr ? " err" : "");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toastEl.className = ""; }, 1800);
+  }
+  // 按钮文字短暂变成结果（已复制/已粘贴/已清除/失败），1.5 秒恢复
+  function flashBtn(btn, text, ok) {
+    if (!btn) return;
+    if (!btn.dataset.label) btn.dataset.label = btn.textContent;
+    clearTimeout(btn._flashTimer);
+    btn.textContent = text;
+    btn.classList.remove("done", "fail");
+    btn.classList.add(ok ? "done" : "fail");
+    btn._flashTimer = setTimeout(function () {
+      btn.textContent = btn.dataset.label;
+      btn.classList.remove("done", "fail");
+    }, 1500);
   }
   function authHeaders() {
     return { "Content-Type": "application/json", "Authorization": token };
@@ -243,26 +271,34 @@ export const clipboardPageHtml = `<!DOCTYPE html>
         saveTimers[idx] = setTimeout(function () { save(idx); }, 800);
       });
 
-      slot.querySelector('[data-act="copy"]').addEventListener("click", function () { copySlot(idx); });
-      slot.querySelector('[data-act="paste"]').addEventListener("click", function () { pasteSlot(idx); });
+      slot.querySelector('[data-act="copy"]').addEventListener("click", function () { copySlot(idx, this); });
+      slot.querySelector('[data-act="paste"]').addEventListener("click", function () { pasteSlot(idx, this); });
       slot.querySelector('[data-act="clear"]').addEventListener("click", function () {
         area.value = "";
         dirty[idx] = true;
         save(idx);
+        flashBtn(this, "✓ 已清除", true);
+        showToast("文本 " + (idx + 1) + " 已清除");
         area.focus();
       });
     })(i);
   }
 
-  function copySlot(idx) {
+  function copySlot(idx, btn) {
     var text = areas[idx].value;
-    function ok() { setStatus("文本 " + (idx + 1) + " 已复制到本机剪贴板"); }
+    function ok() {
+      flashBtn(btn, "✓ 已复制", true);
+      showToast("文本 " + (idx + 1) + " 已复制");
+      setStatus("文本 " + (idx + 1) + " 已复制到本机剪贴板");
+    }
     function fallback() {
       areas[idx].focus();
       areas[idx].select();
       try {
         if (document.execCommand("copy")) { ok(); return; }
       } catch (e) {}
+      flashBtn(btn, "复制失败", false);
+      showToast("复制失败，请长按/右键手动复制", true);
       setStatus("复制失败，请长按/右键手动复制", true);
     }
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -272,19 +308,25 @@ export const clipboardPageHtml = `<!DOCTYPE html>
     }
   }
 
-  function pasteSlot(idx) {
+  function pasteSlot(idx, btn) {
     if (navigator.clipboard && navigator.clipboard.readText) {
       navigator.clipboard.readText().then(function (text) {
         areas[idx].value = text;
         dirty[idx] = true;
         save(idx);
+        flashBtn(btn, "✓ 已粘贴", true);
+        showToast("已粘贴到文本 " + (idx + 1) + " 并同步");
         setStatus("已粘贴到文本 " + (idx + 1) + " 并同步");
       }, function () {
         areas[idx].focus();
+        flashBtn(btn, "粘贴失败", false);
+        showToast("剪贴板权限被拒，请在文本框内手动粘贴", true);
         setStatus("浏览器拒绝读取剪贴板（需 HTTPS 且允许权限），请在文本框内手动粘贴（Ctrl+V / 长按）", true);
       });
     } else {
       areas[idx].focus();
+      flashBtn(btn, "粘贴失败", false);
+      showToast("浏览器不支持按钮粘贴，请手动粘贴", true);
       setStatus("当前浏览器不支持按钮粘贴，请在文本框内手动粘贴（Ctrl+V / 长按）", true);
     }
   }
@@ -304,10 +346,12 @@ export const clipboardPageHtml = `<!DOCTYPE html>
         needLogin();
       } else {
         states[idx].textContent = "保存失败";
+        showToast("保存失败：" + (resp.message || resp.code), true);
         setStatus("保存失败：" + (resp.message || resp.code), true);
       }
     }).catch(function (e) {
       states[idx].textContent = "保存失败";
+      showToast("保存失败：" + e.message, true);
       setStatus("保存失败：" + e.message, true);
     });
   }
