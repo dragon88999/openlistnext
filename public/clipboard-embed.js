@@ -79,7 +79,7 @@
   }
   function needLogin() {
     setStatus("", true);
-    statusEl.innerHTML = '未登录或登录已过期，请先 <a href="/@login">登录 OpenList</a> 后再打开本页。';
+    statusEl.innerHTML = '文件上传/下载需先 <a href="/@login">登录 OpenList</a>；剪贴板文本框不登录可用。';
   }
 
   // ---- 顶部文件上传/下载：调用 OpenList 原接口 ----
@@ -414,8 +414,6 @@
         dirty[idx] = false;
         states[idx].textContent = "已同步 " + new Date().toLocaleTimeString();
         setStatus("已同步，其他设备打开本页即可看到");
-      } else if (resp.code === 401) {
-        needLogin();
       } else {
         states[idx].textContent = "保存失败";
         showToast("保存失败：" + (resp.message || resp.code), true);
@@ -433,7 +431,6 @@
     fetch("/api/clipboard", { headers: authHeaders() })
       .then(function (r) { return r.json(); })
       .then(function (resp) {
-        if (resp.code === 401) { needLogin(); return; }
         if (resp.code !== 200) {
           setStatus("加载失败：" + (resp.message || resp.code), true);
           return;
