@@ -13,8 +13,8 @@ import { getUserFromContext } from "./middlewares"
  *   单组文本上限 1MB UTF-8 字节，5 组拆开存避免总量超限），
  *   兼容读取旧单 key `openlistnext_clipboard`。不触碰 openlistnext_config。
  *   无 KV 时退回进程内存（重启丢失，仅开发环境）。
- * - 鉴权：复用 OpenList 登录 JWT，要求已登录且非 guest 游客，
- *   剪贴板内容敏感，不做公开读写。
+ * - 鉴权：不登录可用（sky 要求）；知道网址者可读写，勿放敏感信息。
+ * - 恢复：覆盖/清除前上一版存 `openlistnext_clipboard_prev_<n>`，POST /api/clipboard/restore 互换恢复。
  */
 
 const CLIPBOARD_KV_KEY = "openlistnext_clipboard"
@@ -22,11 +22,13 @@ const SLOT_COUNT = 5
 // 单组上限：1MB（UTF-8 字节）。EdgeKV 单值上限 1.8MB，留足 JSON 包装余量。
 const MAX_TEXT_BYTES = 1000000
 const slotKey = (i: number) => `${CLIPBOARD_KV_KEY}_${i}`
+const prevKey = (i: number) => `${CLIPBOARD_KV_KEY}_prev_${i}`
 const textBytes = (t: string) => new TextEncoder().encode(t).length
 
 type ClipboardData = { items: string[]; updated_at: string }
 
 let memoryClipboard: ClipboardData | null = null
+let memoryPrev: ({ text: string; updated_at: string } | null)[] = Array.from({ length: SLOT_COUNT }, () => null)
 
 function emptyData(): ClipboardData {
   return {
@@ -111,7 +113,28 @@ async function readClipboard(env: any): Promise<ClipboardData> {
   }
 }
 
-async function writeSlot(env: any, index: number, text: string, updated_at: string): Promise<void> {
+async function readSlot(env: any, index: number): Promise<{ text: string; updated_at: string }> {
+  const v = await kvGet(env, slotKey(index)).catch(() => null)
+  if (v && typeof v.text === "string") return { text: v.text, updated_at: v.updated_at || "" }
+  const data = await readClipboard(env)
+  return { text: data.items[index] || "", updated_at: data.updated_at }
+}
+
+async function readPrev(env: any, index: number): Promise<{ text: string; updated_at: string } | null> {
+  const v = await kvGet(env, prevKey(index)).catch(() => null)
+  if (v && typeof v.text === "string") return { text: v.text, updated_at: v.updated_at || "" }
+  return memoryPrev[index]
+}
+
+async function writeSlot(env: any, index: number, text: string, updated_at: string, backup = true): Promise<void> {
+  if (backup) {
+    const old = await readSlot(env, index)
+    if (old.text !== text) {
+      const prev = { text: old.text, updated_at: old.updated_at || updated_at }
+      memoryPrev[index] = prev
+      await kvPut(env, prevKey(index), prev)
+    }
+  }
   if (!memoryClipboard) memoryClipboard = emptyData()
   memoryClipboard.items[index] = text
   memoryClipboard.updated_at = updated_at
@@ -128,7 +151,17 @@ export const clipboardRouter = new Hono()
 clipboardRouter.get("/", async (c) => {
   // 剪贴板不登录可用（sky 要求）；知道网址者可读写，勿放敏感信息
   const data = await readClipboard(c.env)
-  return c.json({ code: 200, message: "success", data })
+  const prevs = await Promise.all(
+    Array.from({ length: SLOT_COUNT }, (_, i) => readPrev(c.env, i).catch(() => null)),
+  )
+  return c.json({
+    code: 200,
+    message: "success",
+    data: {
+      ...data,
+      prev: prevs.map((v) => (v ? { has_prev: true, updated_at: v.updated_at } : { has_prev: false, updated_at: "" })),
+    },
+  })
 })
 
 clipboardRouter.put("/item", async (c) => {
@@ -169,6 +202,31 @@ clipboardRouter.put("/item", async (c) => {
     )
   }
   return c.json({ code: 200, message: "success", data: { index, updated_at } })
+})
+
+
+clipboardRouter.post("/restore", async (c) => {
+  let body: any = null
+  try { body = await c.req.json() } catch {
+    return c.json({ code: 400, message: "请求体不是合法 JSON", data: null }, 400)
+  }
+  const index = body?.index
+  if (!Number.isInteger(index) || index < 0 || index >= SLOT_COUNT) {
+    return c.json({ code: 400, message: "参数不合法", data: null }, 400)
+  }
+  const prev = await readPrev(c.env, index)
+  if (!prev) return c.json({ code: 404, message: "无上一版可恢复", data: null }, 404)
+  if (textBytes(prev.text) > MAX_TEXT_BYTES) {
+    return c.json({ code: 400, message: "上一版超过 1MB 上限，未恢复", data: null }, 400)
+  }
+  const updated_at = new Date().toISOString()
+  try {
+    // writeSlot 会先把当前内容存为上一版，实现互换，可再恢复回来
+    await writeSlot(c.env, index, prev.text, updated_at)
+  } catch (err: any) {
+    return c.json({ code: 500, message: `恢复失败: ${err?.message || err}`, data: null }, 500)
+  }
+  return c.json({ code: 200, message: "success", data: { index, text: prev.text, updated_at } })
 })
 
 export const clipboardPageHtml = `<!DOCTYPE html>
@@ -554,7 +612,8 @@ export const clipboardPageHtml = `<!DOCTYPE html>
         '<button data-act="clear">清除</button></div>' +
         '<div class="btns small">' +
         '<button data-act="import">导入文本文件</button>' +
-        '<button data-act="export">导出为 txt</button></div>';
+         '<button data-act="export">导出为 txt</button>' +
+        '<button data-act="restore">恢复上一版</button></div>';
       slotsEl.appendChild(slot);
       var area = slot.querySelector("textarea");
       areas[idx] = area;
@@ -574,6 +633,7 @@ export const clipboardPageHtml = `<!DOCTYPE html>
       slot.querySelector('[data-act="copy"]').addEventListener("click", function () { copySlot(idx, this); });
       slot.querySelector('[data-act="import"]').addEventListener("click", function () { importTextFile(idx, this); });
       slot.querySelector('[data-act="export"]').addEventListener("click", function () { exportTextFile(idx, this); });
+      slot.querySelector('[data-act="restore"]').addEventListener("click", function () { restoreSlot(idx, this); });
       slot.querySelector('[data-act="paste"]').addEventListener("click", function () { pasteSlot(idx, this); });
       slot.querySelector('[data-act="clear"]').addEventListener("click", function () {
         area.value = "";
@@ -634,6 +694,17 @@ export const clipboardPageHtml = `<!DOCTYPE html>
       showToast("浏览器不支持按钮粘贴，请手动粘贴", true);
       setStatus("当前浏览器不支持按钮粘贴，请在文本框内手动粘贴（Ctrl+V / 长按）", true);
     }
+  }
+
+  function restoreSlot(idx, btn) {
+    fetch("/api/clipboard/restore", { method: "POST", headers: authHeaders(), body: JSON.stringify({ index: idx }) })
+      .then(function (r) { return r.json(); }).then(function (resp) {
+        if (resp.code === 200 && resp.data) {
+          areas[idx].value = resp.data.text || ""; dirty[idx] = false;
+          updateCount(idx); autoGrow(idx);
+          flashBtn(btn, "✓ 已恢复", true); showToast("文本 " + (idx + 1) + " 已恢复上一版");
+        } else { flashBtn(btn, resp.code === 404 ? "无上一版" : "恢复失败", false); showToast(resp.message || "恢复失败", true); }
+      }).catch(function (e) { flashBtn(btn, "恢复失败", false); showToast("恢复失败：" + e.message, true); });
   }
 
   function save(idx) {

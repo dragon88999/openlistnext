@@ -318,7 +318,8 @@
         '<button data-act="clear">清除</button></div>' +
         '<div class="btns small">' +
         '<button data-act="import">导入文本文件</button>' +
-        '<button data-act="export">导出为 txt</button></div>';
+         '<button data-act="export">导出为 txt</button>' +
+        '<button data-act="restore">恢复上一版</button></div>';
       slotsEl.appendChild(slot);
       var area = slot.querySelector("textarea");
       areas[idx] = area;
@@ -338,6 +339,7 @@
       slot.querySelector('[data-act="copy"]').addEventListener("click", function () { copySlot(idx, this); });
       slot.querySelector('[data-act="import"]').addEventListener("click", function () { importTextFile(idx, this); });
       slot.querySelector('[data-act="export"]').addEventListener("click", function () { exportTextFile(idx, this); });
+      slot.querySelector('[data-act="restore"]').addEventListener("click", function () { restoreSlot(idx, this); });
       slot.querySelector('[data-act="paste"]').addEventListener("click", function () { pasteSlot(idx, this); });
       slot.querySelector('[data-act="clear"]').addEventListener("click", function () {
         area.value = "";
@@ -398,6 +400,29 @@
       showToast("浏览器不支持按钮粘贴，请手动粘贴", true);
       setStatus("当前浏览器不支持按钮粘贴，请在文本框内手动粘贴（Ctrl+V / 长按）", true);
     }
+  }
+
+  function restoreSlot(idx, btn) {
+    fetch("/api/clipboard/restore", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ index: idx })
+    }).then(function (r) { return r.json(); }).then(function (resp) {
+      if (resp.code === 200 && resp.data) {
+        areas[idx].value = resp.data.text || "";
+        dirty[idx] = false;
+        updateCount(idx); autoGrow(idx);
+        states[idx].textContent = "已恢复 " + new Date().toLocaleTimeString();
+        flashBtn(btn, "✓ 已恢复", true);
+        showToast("文本 " + (idx + 1) + " 已恢复上一版");
+      } else {
+        flashBtn(btn, resp.code === 404 ? "无上一版" : "恢复失败", false);
+        showToast(resp.message || "恢复失败", true);
+      }
+    }).catch(function (e) {
+      flashBtn(btn, "恢复失败", false);
+      showToast("恢复失败：" + e.message, true);
+    });
   }
 
   function save(idx) {
