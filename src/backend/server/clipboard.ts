@@ -114,10 +114,11 @@ async function readClipboard(env: any): Promise<ClipboardData> {
 }
 
 async function readSlot(env: any, index: number): Promise<{ text: string; updated_at: string }> {
+  // 只读单组 key：ESA EdgeKV 单请求 fetch 上限 8 次，不能读全部 5 组
   const v = await kvGet(env, slotKey(index)).catch(() => null)
   if (v && typeof v.text === "string") return { text: v.text, updated_at: v.updated_at || "" }
-  const data = await readClipboard(env)
-  return { text: data.items[index] || "", updated_at: data.updated_at }
+  if (memoryClipboard) return { text: memoryClipboard.items[index] || "", updated_at: memoryClipboard.updated_at }
+  return { text: "", updated_at: "" }
 }
 
 async function readPrev(env: any, index: number): Promise<{ text: string; updated_at: string } | null> {
@@ -151,17 +152,7 @@ export const clipboardRouter = new Hono()
 clipboardRouter.get("/", async (c) => {
   // 剪贴板不登录可用（sky 要求）；知道网址者可读写，勿放敏感信息
   const data = await readClipboard(c.env)
-  const prevs = await Promise.all(
-    Array.from({ length: SLOT_COUNT }, (_, i) => readPrev(c.env, i).catch(() => null)),
-  )
-  return c.json({
-    code: 200,
-    message: "success",
-    data: {
-      ...data,
-      prev: prevs.map((v) => (v ? { has_prev: true, updated_at: v.updated_at } : { has_prev: false, updated_at: "" })),
-    },
-  })
+  return c.json({ code: 200, message: "success", data })
 })
 
 clipboardRouter.put("/item", async (c) => {
