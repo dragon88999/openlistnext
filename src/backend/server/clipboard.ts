@@ -14,7 +14,7 @@ import { getUserFromContext } from "./middlewares"
  *   兼容读取旧单 key `openlistnext_clipboard`。不触碰 openlistnext_config。
  *   无 KV 时退回进程内存（重启丢失，仅开发环境）。
  * - 鉴权：不登录可用（sky 要求）；知道网址者可读写，勿放敏感信息。
- * - 恢复：覆盖/清除前上一版存 `openlistnext_clipboard_prev_<n>`，POST /api/clipboard/restore 互换恢复。
+ * - 恢复：覆盖/清除前上一版存 `openlistnext_clipboard_prev_<n>`，POST /api/clipboard/restore 互换恢复；长按清除 POST /api/clipboard/purge 当前+上一版彻底删除。
  */
 
 const CLIPBOARD_KV_KEY = "openlistnext_clipboard"
@@ -91,6 +91,21 @@ async function kvPut(env: any, key: string, data: any): Promise<void> {
   }
 }
 
+async function kvDelete(env: any, key: string): Promise<boolean> {
+  const { binding, mode } = await getKvBinding(env)
+  if (mode === "none" || !binding) return false
+  try {
+    if (typeof binding.delete === "function") { await binding.delete(key); return true }
+    if (typeof binding.del === "function") { await binding.del(key); return true }
+    if (binding.type === "cf_rest") {
+      const url = `https://api.cloudflare.com/client/v4/accounts/${binding.accountId}/storage/kv/namespaces/${binding.namespaceId}/values/${key}`
+      const res = await fetch(url, { method: "DELETE", headers: { Authorization: `Bearer ${binding.token}` } })
+      return res.ok
+    }
+  } catch { return false }
+  return false
+}
+
 async function readClipboard(env: any): Promise<ClipboardData> {
   try {
     const slots = await Promise.all(
@@ -123,6 +138,7 @@ async function readSlot(env: any, index: number): Promise<{ text: string; update
 
 async function readPrev(env: any, index: number): Promise<{ text: string; updated_at: string } | null> {
   const v = await kvGet(env, prevKey(index)).catch(() => null)
+  if (v?.deleted) return null
   if (v && typeof v.text === "string") return { text: v.text, updated_at: v.updated_at || "" }
   return memoryPrev[index]
 }
@@ -218,6 +234,31 @@ clipboardRouter.post("/restore", async (c) => {
     return c.json({ code: 500, message: `恢复失败: ${err?.message || err}`, data: null }, 500)
   }
   return c.json({ code: 200, message: "success", data: { index, text: prev.text, updated_at } })
+})
+
+clipboardRouter.post("/purge", async (c) => {
+  // 长按清除：当前 + 上一版一起彻底删除，不留可恢复副本
+  let body: any = null
+  try { body = await c.req.json() } catch {
+    return c.json({ code: 400, message: "请求体不是合法 JSON", data: null }, 400)
+  }
+  const index = body?.index
+  if (!Number.isInteger(index) || index < 0 || index >= SLOT_COUNT) {
+    return c.json({ code: 400, message: "参数不合法", data: null }, 400)
+  }
+  const updated_at = new Date().toISOString()
+  try {
+    await writeSlot(c.env, index, "", updated_at, false)
+    memoryPrev[index] = null
+    const deleted = await kvDelete(c.env, prevKey(index))
+    if (!deleted) {
+      // KV 无 delete 时写墓碑，readPrev 识别为无上一版，旧内容被覆盖抹掉
+      await kvPut(c.env, prevKey(index), { text: "", updated_at, deleted: true })
+    }
+  } catch (err: any) {
+    return c.json({ code: 500, message: `彻底删除失败: ${err?.message || err}`, data: null }, 500)
+  }
+  return c.json({ code: 200, message: "success", data: { index, updated_at } })
 })
 
 export const clipboardPageHtml = `<!DOCTYPE html>
@@ -626,15 +667,35 @@ export const clipboardPageHtml = `<!DOCTYPE html>
       slot.querySelector('[data-act="export"]').addEventListener("click", function () { exportTextFile(idx, this); });
       slot.querySelector('[data-act="restore"]').addEventListener("click", function () { restoreSlot(idx, this); });
       slot.querySelector('[data-act="paste"]').addEventListener("click", function () { pasteSlot(idx, this); });
-      slot.querySelector('[data-act="clear"]').addEventListener("click", function () {
-        area.value = "";
-        updateCount(idx); autoGrow(idx);
-        dirty[idx] = true;
-        save(idx);
-        flashBtn(this, "✓ 已清除", true);
-        showToast("文本 " + (idx + 1) + " 已清除");
-        area.focus();
-      });
+      (function (clearBtn) {
+        var pressTimer = null, longPressed = false;
+        function cancelPress() {
+          if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; }
+          if (!longPressed && clearBtn.textContent === "长按彻底删除…") clearBtn.textContent = "清除";
+        }
+        clearBtn.addEventListener("pointerdown", function () {
+          longPressed = false;
+          clearBtn.textContent = "长按彻底删除…";
+          pressTimer = setTimeout(function () {
+            pressTimer = null; longPressed = true;
+            purgeSlot(idx, clearBtn);
+          }, 800);
+        });
+        clearBtn.addEventListener("pointerup", cancelPress);
+        clearBtn.addEventListener("pointerleave", cancelPress);
+        clearBtn.addEventListener("pointercancel", cancelPress);
+        clearBtn.addEventListener("contextmenu", function (e) { e.preventDefault(); });
+        clearBtn.addEventListener("click", function () {
+          if (longPressed) { longPressed = false; return; }
+          area.value = "";
+          updateCount(idx); autoGrow(idx);
+          dirty[idx] = true;
+          save(idx);
+          flashBtn(clearBtn, "✓ 已清除", true);
+          showToast("文本 " + (idx + 1) + " 已清除（长按清除可彻底删除）");
+          area.focus();
+        });
+      })(slot.querySelector('[data-act="clear"]'));
     })(i);
   }
 
@@ -685,6 +746,30 @@ export const clipboardPageHtml = `<!DOCTYPE html>
       showToast("浏览器不支持按钮粘贴，请手动粘贴", true);
       setStatus("当前浏览器不支持按钮粘贴，请在文本框内手动粘贴（Ctrl+V / 长按）", true);
     }
+  }
+
+
+  function purgeSlot(idx, btn) {
+    fetch("/api/clipboard/purge", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ index: idx })
+    }).then(function (r) { return r.json(); }).then(function (resp) {
+      if (resp.code === 200) {
+        areas[idx].value = ""; dirty[idx] = false;
+        clearTimeout(saveTimers[idx]);
+        updateCount(idx); autoGrow(idx);
+        states[idx].textContent = "已彻底删除 " + new Date().toLocaleTimeString();
+        flashBtn(btn, "✓ 已彻底删除", true);
+        showToast("文本 " + (idx + 1) + " 已彻底删除，上一版也已抹掉");
+      } else {
+        flashBtn(btn, "删除失败", false);
+        showToast(resp.message || "彻底删除失败", true);
+      }
+    }).catch(function (e) {
+      flashBtn(btn, "删除失败", false);
+      showToast("彻底删除失败：" + e.message, true);
+    });
   }
 
   function restoreSlot(idx, btn) {

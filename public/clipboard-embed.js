@@ -341,15 +341,35 @@
       slot.querySelector('[data-act="export"]').addEventListener("click", function () { exportTextFile(idx, this); });
       slot.querySelector('[data-act="restore"]').addEventListener("click", function () { restoreSlot(idx, this); });
       slot.querySelector('[data-act="paste"]').addEventListener("click", function () { pasteSlot(idx, this); });
-      slot.querySelector('[data-act="clear"]').addEventListener("click", function () {
-        area.value = "";
-        updateCount(idx); autoGrow(idx);
-        dirty[idx] = true;
-        save(idx);
-        flashBtn(this, "✓ 已清除", true);
-        showToast("文本 " + (idx + 1) + " 已清除");
-        area.focus();
-      });
+      (function (clearBtn) {
+        var pressTimer = null, longPressed = false;
+        function cancelPress() {
+          if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; }
+          if (!longPressed && clearBtn.textContent === "长按彻底删除…") clearBtn.textContent = "清除";
+        }
+        clearBtn.addEventListener("pointerdown", function () {
+          longPressed = false;
+          clearBtn.textContent = "长按彻底删除…";
+          pressTimer = setTimeout(function () {
+            pressTimer = null; longPressed = true;
+            purgeSlot(idx, clearBtn);
+          }, 800);
+        });
+        clearBtn.addEventListener("pointerup", cancelPress);
+        clearBtn.addEventListener("pointerleave", cancelPress);
+        clearBtn.addEventListener("pointercancel", cancelPress);
+        clearBtn.addEventListener("contextmenu", function (e) { e.preventDefault(); });
+        clearBtn.addEventListener("click", function () {
+          if (longPressed) { longPressed = false; return; }
+          area.value = "";
+          updateCount(idx); autoGrow(idx);
+          dirty[idx] = true;
+          save(idx);
+          flashBtn(clearBtn, "✓ 已清除", true);
+          showToast("文本 " + (idx + 1) + " 已清除（长按清除可彻底删除）");
+          area.focus();
+        });
+      })(slot.querySelector('[data-act="clear"]'));
     })(i);
   }
 
@@ -400,6 +420,30 @@
       showToast("浏览器不支持按钮粘贴，请手动粘贴", true);
       setStatus("当前浏览器不支持按钮粘贴，请在文本框内手动粘贴（Ctrl+V / 长按）", true);
     }
+  }
+
+
+  function purgeSlot(idx, btn) {
+    fetch("/api/clipboard/purge", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ index: idx })
+    }).then(function (r) { return r.json(); }).then(function (resp) {
+      if (resp.code === 200) {
+        areas[idx].value = ""; dirty[idx] = false;
+        clearTimeout(saveTimers[idx]);
+        updateCount(idx); autoGrow(idx);
+        states[idx].textContent = "已彻底删除 " + new Date().toLocaleTimeString();
+        flashBtn(btn, "✓ 已彻底删除", true);
+        showToast("文本 " + (idx + 1) + " 已彻底删除，上一版也已抹掉");
+      } else {
+        flashBtn(btn, "删除失败", false);
+        showToast(resp.message || "彻底删除失败", true);
+      }
+    }).catch(function (e) {
+      flashBtn(btn, "删除失败", false);
+      showToast("彻底删除失败：" + e.message, true);
+    });
   }
 
   function restoreSlot(idx, btn) {
